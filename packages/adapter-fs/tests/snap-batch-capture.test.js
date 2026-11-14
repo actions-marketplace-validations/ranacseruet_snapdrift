@@ -217,7 +217,8 @@ describe('@snapdrift/adapter-fs — runSnapBatchCapture', () => {
       viewport: 'desktop',
       imagePath: 'screenshots/home.png',
       width: 10,
-      height: 10
+      height: 10,
+      fullPage: true
     });
     expect(manifest.screenshots[1]).toEqual({
       id: 'mobile-pricing',
@@ -225,7 +226,8 @@ describe('@snapdrift/adapter-fs — runSnapBatchCapture', () => {
       viewport: 'mobile',
       imagePath: 'screenshots/mobile-pricing.png',
       width: 10,
-      height: 10
+      height: 10,
+      fullPage: true
     });
 
     // Verify results.json
@@ -240,6 +242,104 @@ describe('@snapdrift/adapter-fs — runSnapBatchCapture', () => {
     expect(homeFile).toHaveLength(DEFAULT_TEST_PNG.length);
     const pricingFile = await fs.readFile(path.join(outDir, 'screenshots', 'mobile-pricing.png'));
     expect(pricingFile).toHaveLength(DEFAULT_TEST_PNG.length);
+  });
+
+  test('fails fast when the batch reports a terminal failed status', async () => {
+    process.env.SNAP_API_KEY = 'test-token';
+    const config = {
+      baselineArtifactName: 'baseline',
+      workingDirectory: tempDir,
+      baseUrl: 'https://preview.example.com',
+      resultsFile: 'results.json',
+      manifestFile: 'manifest.json',
+      screenshotsRoot: 'screenshots',
+      capture: 'snap',
+      routes: [{ id: 'home', path: '/', viewport: 'desktop' }],
+      diff: { threshold: 0.01, mode: 'report-only' }
+    };
+    await fs.writeFile(configPath, JSON.stringify(config));
+
+    let pollCount = 0;
+    const mockFetch = async (url, options = {}) => {
+      if (url.endsWith('/v1/screenshots') && options.method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ batchId: 'batch_dead', status: 'queued' })
+        };
+      }
+      if (url.endsWith('/v1/screenshots/batch_dead')) {
+        pollCount++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'failed', error: { error: 'render worker crashed', code: 'render_crash' } })
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    await expect(runSnapBatchCapture({ configPath, fetchFn: mockFetch, pollIntervalMs: 10, timeoutMs: 60000 }))
+      .rejects.toThrow(/batch_dead.*failed: render worker crashed/);
+    // Without the fast-fail this would spin until the timeout instead.
+    expect(pollCount).toBe(1);
+  });
+
+  test('bounds concurrent screenshot downloads', async () => {
+    process.env.SNAP_API_KEY = 'test-token';
+    const routes = ['a', 'b', 'c', 'd'].map((id) => ({ id: `route-${id}`, path: `/${id}`, viewport: 'desktop' }));
+    const config = {
+      baselineArtifactName: 'baseline',
+      workingDirectory: tempDir,
+      baseUrl: 'https://preview.example.com',
+      resultsFile: 'results.json',
+      manifestFile: 'manifest.json',
+      screenshotsRoot: 'screenshots',
+      capture: 'snap',
+      routes,
+      diff: { threshold: 0.01, mode: 'report-only' }
+    };
+    await fs.writeFile(configPath, JSON.stringify(config));
+
+    let active = 0;
+    let maxActive = 0;
+    const mockFetch = async (url, options = {}) => {
+      if (url.endsWith('/v1/screenshots') && options.method === 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ batchId: 'batch_dl', status: 'queued' })
+        };
+      }
+      if (url.endsWith('/v1/screenshots/batch_dl')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'completed',
+            items: routes.map((route) => ({ status: 'succeeded', imageUrl: `https://cdn.example.com/${route.id}.png`, durationMs: 10 }))
+          })
+        };
+      }
+      if (url.startsWith('https://cdn.example.com/')) {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return { ok: true, status: 200, arrayBuffer: async () => DEFAULT_TEST_PNG };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const result = await runSnapBatchCapture({
+      configPath,
+      fetchFn: mockFetch,
+      pollIntervalMs: 10,
+      downloadConcurrency: 2
+    });
+
+    expect(result.selectedRouteIds).toHaveLength(4);
+    expect(maxActive).toBe(2);
   });
 
   test('throws when an item in batch fails', async () => {
@@ -644,6 +744,138 @@ describe('@snapdrift/adapter-fs — runSnapBatchCapture', () => {
     const result = await runSnapBatchCapture({ configPath, fetchFn: mockFetch, pollIntervalMs: 10 });
     expect(pollAttempts).toBe(2);
     expect(result.selectedRouteIds).toEqual(['home']);
+  });
+
+  test('forwards root and per-route fullPage flags in batch screenshot request payload', async () => {
+    process.env.SNAP_API_KEY = 'snap-test-token';
+    const configPath = path.join(tempDir, 'snapdrift-fullpage.json');
+    const config = {
+      baselineArtifactName: 'snapdrift-baseline',
+      workingDirectory: tempDir,
+      baseUrl: 'https://preview.example.com',
+      resultsFile: 'qa-artifacts/snapdrift/current/results.json',
+      manifestFile: 'qa-artifacts/snapdrift/current/manifest.json',
+      screenshotsRoot: 'qa-artifacts/snapdrift/current',
+      screenshot: { fullPage: false },
+      routes: [
+        { id: 'inherited-viewport', path: '/home', viewport: 'desktop' },
+        { id: 'explicit-full', path: '/pricing', viewport: 'desktop', fullPage: true },
+        { id: 'explicit-viewport', path: '/tool', viewport: 'mobile', fullPage: false }
+      ],
+      diff: { threshold: 0.01, mode: 'report-only' }
+    };
+    await fs.writeFile(configPath, JSON.stringify(config));
+
+    let submittedPayload = null;
+
+    const mockFetch = async (url, options = {}) => {
+      if (typeof url === 'string' && url.endsWith('/v1/screenshots') && options.method === 'POST') {
+        submittedPayload = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ batchId: 'batch_fullpage', status: 'queued' })
+        };
+      }
+      if (typeof url === 'string' && url.endsWith('/v1/screenshots/batch_fullpage')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'completed',
+            items: [
+              { status: 'succeeded', imageUrl: 'https://cdn.example.com/item1.png' },
+              { status: 'succeeded', imageUrl: 'https://cdn.example.com/item2.png' },
+              { status: 'succeeded', imageUrl: 'https://cdn.example.com/item3.png' }
+            ]
+          })
+        };
+      }
+      if (typeof url === 'string' && url.startsWith('https://cdn.example.com/item')) {
+        return { ok: true, status: 200, arrayBuffer: async () => DEFAULT_TEST_PNG };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const result = await runSnapBatchCapture({ configPath, fetchFn: mockFetch, pollIntervalMs: 10 });
+    expect(submittedPayload).not.toBeNull();
+    expect(submittedPayload.fullPage).toBe(false);
+    expect(submittedPayload.items).toHaveLength(3);
+    // Inherited route has no explicit fullPage on item (inherits false from batch top-level)
+    expect(submittedPayload.items[0].fullPage).toBeUndefined();
+    // Explicit routes forward their fullPage value
+    expect(submittedPayload.items[1].fullPage).toBe(true);
+    expect(submittedPayload.items[2].fullPage).toBe(false);
+
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, 'utf8'));
+    expect(manifest.captureProfile.settings.screenshot.fullPage).toBe(false);
+    expect(manifest.screenshots[0].fullPage).toBe(false);
+    expect(manifest.screenshots[1].fullPage).toBe(true);
+    expect(manifest.screenshots[2].fullPage).toBe(false);
+  });
+
+  test('keeps capture profile fullPage independent of route scoping in Snap Cloud batch capture', async () => {
+    process.env.SNAP_API_KEY = 'snap-test-token';
+    const config = {
+      baselineArtifactName: 'snapdrift-baseline',
+      workingDirectory: tempDir,
+      baseUrl: 'https://preview.example.com',
+      resultsFile: 'qa-artifacts/snapdrift/current/results.json',
+      manifestFile: 'qa-artifacts/snapdrift/current/manifest.json',
+      screenshotsRoot: 'qa-artifacts/snapdrift/current',
+      routes: [
+        { id: 'default-full', path: '/home', viewport: 'desktop' },
+        { id: 'explicit-viewport', path: '/tool', viewport: 'mobile', fullPage: false }
+      ],
+      diff: { threshold: 0.01, mode: 'report-only' }
+    };
+    await fs.writeFile(configPath, JSON.stringify(config));
+
+    let submittedPayload = null;
+
+    const mockFetch = async (url, options = {}) => {
+      if (typeof url === 'string' && url.endsWith('/v1/screenshots') && options.method === 'POST') {
+        submittedPayload = JSON.parse(options.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ batchId: 'batch_scope_test', status: 'queued' })
+        };
+      }
+      if (typeof url === 'string' && url.endsWith('/v1/screenshots/batch_scope_test')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'completed',
+            items: [
+              { status: 'succeeded', imageUrl: 'https://cdn.example.com/item1.png' }
+            ]
+          })
+        };
+      }
+      if (typeof url === 'string' && url.startsWith('https://cdn.example.com/item')) {
+        return { ok: true, status: 200, arrayBuffer: async () => DEFAULT_TEST_PNG };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const result = await runSnapBatchCapture({
+      configPath,
+      routeIds: ['explicit-viewport'],
+      fetchFn: mockFetch,
+      pollIntervalMs: 10
+    });
+
+    expect(submittedPayload.fullPage).toBe(true);
+    expect(submittedPayload.items).toHaveLength(1);
+    expect(submittedPayload.items[0].fullPage).toBe(false);
+
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, 'utf8'));
+    expect(manifest.captureProfile.settings.screenshot.fullPage).toBe(true);
+    expect(manifest.screenshots).toHaveLength(1);
+    expect(manifest.screenshots[0].id).toBe('explicit-viewport');
+    expect(manifest.screenshots[0].fullPage).toBe(false);
   });
 });
 

@@ -113,6 +113,11 @@ export interface VisualRegressionRouteConfig {
   viewport: VisualViewport;
   changePaths?: string[];
   navigationTimeout?: number;
+  fullPage?: boolean;
+}
+
+export interface VisualRegressionScreenshotConfig {
+  fullPage?: boolean;
 }
 
 export function sanitizeRouteId(id: string): string;
@@ -137,6 +142,8 @@ export interface VisualRegressionConfig {
     comparisonPolicy?: ComparisonPolicy;
   };
   selection?: VisualRegressionSelectionConfig;
+  screenshot?: VisualRegressionScreenshotConfig;
+  fullPage?: boolean;
   provider?: 'local' | 'snap';
   capture?: 'playwright' | 'snap';
   snap?: SnapConfig;
@@ -152,6 +159,7 @@ export interface VisualBaselineRouteResult {
   width?: number;
   height?: number;
   error?: string;
+  fullPage?: boolean;
 }
 
 export interface VisualScreenshotManifestEntry {
@@ -161,6 +169,7 @@ export interface VisualScreenshotManifestEntry {
   imagePath: string;
   width: number;
   height: number;
+  fullPage?: boolean;
 }
 
 export interface VisualScreenshotManifest {
@@ -402,22 +411,6 @@ export interface ProviderPublishBaselineResult {
   bundleDir: string;
 }
 
-export interface ProviderFetchBaselineOptions {
-  githubToken: string;
-  repository?: string;
-  workflowId?: string;
-  branch?: string;
-}
-
-export interface ProviderBaselineData {
-  resultsPath: string;
-  manifestPath: string;
-  runDir: string;
-  screenshotsDir: string;
-  artifactName: string;
-  headSha: string;
-}
-
 export interface ProviderCommentMeta {
   artifactName?: string;
   artifactUrl?: string;
@@ -431,7 +424,6 @@ export interface VisualProvider {
   capture(options: ProviderCaptureOptions): Promise<ProviderCaptureResult>;
   diff(options: ProviderDiffOptions): Promise<ProviderDiffResult>;
   publishBaseline(options: ProviderPublishBaselineOptions): Promise<ProviderPublishBaselineResult>;
-  fetchLatestBaseline(options: ProviderFetchBaselineOptions): Promise<ProviderBaselineData | null>;
   buildCommentBody(summary: VisualReportSummary, meta?: ProviderCommentMeta): string;
 }
 

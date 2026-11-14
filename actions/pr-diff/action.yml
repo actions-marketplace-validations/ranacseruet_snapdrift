@@ -273,7 +273,17 @@ runs:
       if: steps.scope.outputs.should_run == 'true' && ((steps.config.outputs.provider != 'snap' && (steps.config.outputs.capture_engine != 'snap' || steps.config.outputs.is_local_base_url == 'true')) || steps.config.outputs.on_unavailable == 'fallback-local' || steps.config.outputs.snap_local_capture == 'true')
       shell: bash
       run: |
-        "$ACTION_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+        # --with-deps apt-installs the browser's OS libraries, which needs
+        # passwordless sudo (GitHub-hosted runners have it; hardened
+        # self-hosted runners do not). Without sudo, install the browser
+        # alone and rely on the OS libraries being provisioned already —
+        # if they are not, the capture below fails with the missing library
+        # named, which is the honest failure.
+        if sudo -n true 2>/dev/null; then
+          "$ACTION_ROOT/node_modules/.bin/playwright" install --with-deps --only-shell chromium
+        else
+          "$ACTION_ROOT/node_modules/.bin/playwright" install --only-shell chromium
+        fi
 
     - id: capture
       if: steps.scope.outputs.should_run == 'true'
@@ -584,7 +594,10 @@ runs:
       with:
         name: ${{ steps.context.outputs.artifact_name }}
         retention-days: ${{ inputs.artifact-retention-days }}
-        if-no-files-found: warn
+        # A drift upload that contains no files means staging ran but produced
+        # nothing; downstream consumers would download an empty artifact and
+        # misread it as "no drift". Fail instead of warn.
+        if-no-files-found: error
         path: ${{ steps.stage.outputs.bundle_dir }}
 
     - if: always()
@@ -687,6 +700,13 @@ runs:
     # has nothing to evaluate — `warn-and-skip` means "do not fail my build".
     - if: steps.scope.outputs.should_run == 'true' && steps.capture.outputs.provider != 'skipped' && steps.compare.outputs.skipped != 'true' && (steps.baseline.outputs.found == 'true' || steps.capture.outputs.provider == 'snap')
       shell: bash
+      env:
+        # Consume the compare step's summary_path output rather than hardcoding
+        # the default drift directory: a repo-level workingDirectory or
+        # outDir override moves the summary, and the hardcoded path then read
+        # a stale file (or failed with ENOENT) while the real summary said
+        # something different.
+        SUMMARY_JSON_PATH: ${{ steps.compare.outputs.summary_path }}
       run: |
         node --input-type=module <<'EOF'
         import fs from 'node:fs/promises';
@@ -695,7 +715,7 @@ runs:
 
         const modulePath = path.resolve(process.env.ACTION_ROOT, 'lib/compare-results.mjs');
         const { shouldFailDriftCheck, formatDriftFailureMessage } = await import(pathToFileURL(modulePath));
-        const summaryModulePath = path.resolve('qa-artifacts/snapdrift/drift/current/summary.json');
+        const summaryModulePath = path.resolve(process.env.SUMMARY_JSON_PATH);
         const summary = JSON.parse(await fs.readFile(summaryModulePath, 'utf8'));
 
         if (shouldFailDriftCheck(summary)) {

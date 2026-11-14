@@ -68,10 +68,17 @@ async function ensureDirectory(targetPath) {
  */
 export function assertNavigationOk(response, route, targetUrl) {
   if (response && response.status() >= 400) {
-    throw new Error(
+    const error = new Error(
       `Route "${route.id}" returned HTTP ${response.status()} for ${targetUrl} — ` +
       `refusing to capture an error page as a screenshot. Check the route path/baseUrl.`
     );
+    // 4xx (other than the transient 408/429) means the page answered with an
+    // error and a retry with identical inputs will get the same answer, so
+    // captureRouteWithRetry does not burn the retry budget on it.
+    if (response.status() < 500 && response.status() !== 408 && response.status() !== 429) {
+      /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (error)).deterministic = true;
+    }
+    throw error;
   }
 }
 
@@ -142,9 +149,10 @@ function viewportContextOptions(viewport) {
  * @param {SnapdriftRouteConfig} route
  * @param {string} baseUrl
  * @param {string} screenshotsRoot
- * @returns {Promise<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number] }>}
+ * @param {boolean} [defaultFullPage]
+ * @returns {Promise<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number], deterministic?: boolean }>}
  */
-async function captureRoute(browser, route, baseUrl, screenshotsRoot) {
+async function captureRoute(browser, route, baseUrl, screenshotsRoot, defaultFullPage = true) {
   const startedAt = Date.now();
   let context;
 
@@ -164,9 +172,11 @@ async function captureRoute(browser, route, baseUrl, screenshotsRoot) {
     const imagePath = path.join('screenshots', `${sanitizeRouteId(route.id)}.png`);
     const absoluteImagePath = path.join(screenshotsRoot, imagePath);
     await ensureParentDirectory(absoluteImagePath);
+    const fullPage = route.fullPage ?? defaultFullPage;
     const screenshotBuffer = await page.screenshot({
       path: absoluteImagePath,
-      ...screenshotSettings
+      ...screenshotSettings,
+      fullPage
     });
     const { width, height } = requirePngDimensions(screenshotBuffer);
 
@@ -179,13 +189,15 @@ async function captureRoute(browser, route, baseUrl, screenshotsRoot) {
       imagePath,
       width,
       height,
+      fullPage,
       manifestEntry: {
         id: route.id,
         path: route.path,
         viewport: route.viewport,
         imagePath,
         width,
-        height
+        height,
+        fullPage
       }
     };
   } catch (error) {
@@ -195,7 +207,10 @@ async function captureRoute(browser, route, baseUrl, screenshotsRoot) {
       viewport: route.viewport,
       status: 'failed',
       durationMs: Date.now() - startedAt,
-      error: error instanceof Error ? error.message : String(error)
+      error: error instanceof Error ? error.message : String(error),
+      // Internal flag: a deterministic failure (e.g. HTTP 404) skips the
+      // retry. Not copied into results.json by runBaselineCapture.
+      deterministic: /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (error))?.deterministic === true
     };
   } finally {
     await context?.close();
@@ -209,28 +224,43 @@ const CAPTURE_MAX_RETRIES = 1;
  * @param {SnapdriftRouteConfig} route
  * @param {string} baseUrl
  * @param {string} screenshotsRoot
- * @returns {Promise<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number] }>}
+ * @param {boolean} [defaultFullPage]
+ * @returns {Promise<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number], deterministic?: boolean }>}
  */
-async function captureRouteWithRetry(browser, route, baseUrl, screenshotsRoot) {
-  let result = await captureRoute(browser, route, baseUrl, screenshotsRoot);
+async function captureRouteWithRetry(browser, route, baseUrl, screenshotsRoot, defaultFullPage = true) {
+  let result = await captureRoute(browser, route, baseUrl, screenshotsRoot, defaultFullPage);
   for (let attempt = 1; attempt <= CAPTURE_MAX_RETRIES && result.status !== 'passed'; attempt++) {
+    if (result.deterministic) {
+      // Same inputs will return the same HTTP error; retrying only doubles
+      // the capture time for permanently broken routes.
+      break;
+    }
     console.log(`[SnapDrift] Retrying route ${route.id} (attempt ${attempt + 1}/${CAPTURE_MAX_RETRIES + 1})...`);
-    result = await captureRoute(browser, route, baseUrl, screenshotsRoot);
+    result = await captureRoute(browser, route, baseUrl, screenshotsRoot, defaultFullPage);
   }
   return result;
 }
 
 /**
- * @param {import('playwright').Browser} browser
+ * Capture a group of routes that share a viewport.
+ *
+ * `limit` is the run-wide concurrency limiter created once in
+ * `runBaselineCapture` and shared across all viewport groups: per-group
+ * limiters would multiply the effective concurrency by the number of
+ * distinct viewports, since every group runs in parallel against one
+ * shared browser instance.
+ *
+ * @param {any} browser
+ * @param {<T>(fn: () => Promise<T>) => Promise<T>} limit
  * @param {Array<{ route: SnapdriftRouteConfig, originalIndex: number }>} entries
  * @param {string} baseUrl
  * @param {string} screenshotsRoot
  * @param {number} totalRoutes
- * @param {Array<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number] }>} out
+ * @param {Array<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number], deterministic?: boolean }>} out
+ * @param {boolean} [defaultFullPage]
  * @returns {Promise<void>}
  */
-async function captureViewportRoutes(browser, entries, baseUrl, screenshotsRoot, totalRoutes, out) {
-  const limit = createConcurrencyLimiter(SNAPDRIFT_CAPTURE_CONCURRENCY);
+async function captureViewportRoutes(browser, limit, entries, baseUrl, screenshotsRoot, totalRoutes, out, defaultFullPage = true) {
   await Promise.all(entries.map(({ route, originalIndex }) =>
     limit(async () => {
       // Log the fully resolved target URL, not just the route id. When a run
@@ -244,7 +274,7 @@ async function captureViewportRoutes(browser, entries, baseUrl, screenshotsRoot,
         targetUrl = new URL(route.path, baseUrl).toString();
       } catch { /* keep the raw path for the log line */ }
       console.log(`[SnapDrift] Capturing route ${originalIndex + 1}/${totalRoutes}: ${route.id} (${viewportLabel(route.viewport)}) -> ${targetUrl}`);
-      out[originalIndex] = await captureRouteWithRetry(browser, route, baseUrl, screenshotsRoot);
+      out[originalIndex] = await captureRouteWithRetry(browser, route, baseUrl, screenshotsRoot, defaultFullPage);
     })
   ));
 }
@@ -306,11 +336,35 @@ export async function runBaselineCapture(options = {}) {
     screenshots: []
   };
 
-  const browser = await chromium.launch(launchSettings);
   const captureStartedAt = Date.now();
   let failures = 0;
+  let browser;
 
   try {
+    try {
+      browser = await chromium.launch(launchSettings);
+    } catch (error) {
+      // The most common CI capture failure is a missing browser binary or a
+      // launch sandbox error. Record it per route and still write the
+      // results/manifest in the finally below, so downstream reports show
+      // what actually broke instead of a confusing "unable to load baseline
+      // results" for a file that was never written.
+      failures = routes.length;
+      for (const route of routes) {
+        results.routes.push({
+          id: route.id,
+          path: route.path,
+          viewport: route.viewport,
+          status: 'failed',
+          durationMs: 0,
+          error: `Browser launch failed: ${error instanceof Error ? error.message : String(error)}`
+        });
+      }
+      throw error;
+    }
+
+    const defaultFullPage = config.screenshot?.fullPage ?? config.fullPage ?? true;
+
     manifest.captureProfile = validateCaptureProfile({
       schemaVersion: CAPTURE_PROFILE_SCHEMA_VERSION,
       engineVersion,
@@ -322,7 +376,7 @@ export async function runBaselineCapture(options = {}) {
       locale: contextSettings.locale,
       timezone: contextSettings.timezoneId,
       settings: {
-        screenshot: { ...screenshotSettings },
+        screenshot: { ...screenshotSettings, fullPage: defaultFullPage },
         readiness: { waitUntil: 'load', settleDelayMs: SNAPDRIFT_SETTLE_DELAY_MS },
         context: {
           isolation: 'fresh-context-per-attempt',
@@ -349,11 +403,17 @@ export async function runBaselineCapture(options = {}) {
     }
 
     // Pre-allocate results array; captureViewportRoutes fills slots by originalIndex.
-    /** @type {Array<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number] }>} */
+    /** @type {Array<BaselineRouteResult & { manifestEntry?: ScreenshotManifest['screenshots'][number], deterministic?: boolean }>} */
     const captureResults = new Array(routes.length);
 
+    // One run-wide limiter shared by every viewport group: all groups run in
+    // parallel against one browser, so a per-group limit would scale effective
+    // concurrency with the number of configured viewports (e.g. 4 viewports ×
+    // SNAPDRIFT_CAPTURE_CONCURRENCY contexts) and risk OOM on small runners.
+    const limit = createConcurrencyLimiter(SNAPDRIFT_CAPTURE_CONCURRENCY);
+
     await Promise.all([...byViewport.values()].map((entries) =>
-      captureViewportRoutes(browser, entries, config.baseUrl, screenshotsRoot, routes.length, captureResults)
+      captureViewportRoutes(browser, limit, entries, config.baseUrl, screenshotsRoot, routes.length, captureResults, defaultFullPage)
     ));
 
     // Merge results in original route order.
@@ -367,6 +427,7 @@ export async function runBaselineCapture(options = {}) {
         imagePath: capture.imagePath,
         width: capture.width,
         height: capture.height,
+        fullPage: capture.fullPage,
         error: capture.error
       });
       if (capture.manifestEntry) {
@@ -378,15 +439,26 @@ export async function runBaselineCapture(options = {}) {
     }
     console.log(`[SnapDrift] Captured ${routes.length - failures}/${routes.length} route(s) in ${((Date.now() - captureStartedAt) / 1000).toFixed(1)}s.`);
   } finally {
-    await browser.close();
+    // Write the artifacts before closing the browser, and never let a
+    // browser.close() rejection mask a write failure (or the original capture
+    // error): writes always run first, close always runs, close failures are
+    // logged rather than thrown.
     results.finishedAt = new Date().toISOString();
     results.passed = failures === 0;
     manifest.generatedAt = new Date().toISOString();
 
-    await Promise.all([
-      fs.writeFile(resultsPath, JSON.stringify(results, null, 2)),
-      fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2))
-    ]);
+    try {
+      await Promise.all([
+        fs.writeFile(resultsPath, JSON.stringify(results, null, 2)),
+        fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2))
+      ]);
+    } finally {
+      if (browser) {
+        await browser.close().catch((closeError) => {
+          console.error(`[SnapDrift] Browser close failed: ${closeError instanceof Error ? closeError.message : String(closeError)}`);
+        });
+      }
+    }
   }
 
   if (failures > 0) {

@@ -8,7 +8,7 @@ Examples use the public release tag for readability. If your organization requir
 
 - SnapDrift provisions Node 22 internally.
 - The consumer app can use any stack as long as it can be started and reached at `baseUrl`.
-- The runner must be Ubuntu-compatible because Playwright Chromium is installed with system dependencies.
+- The runner must be pinned to a stable Ubuntu-compatible image (for example `ubuntu-24.04`) because Playwright Chromium is installed with system dependencies and local capture profiles fingerprint the OS. Avoid a moving `ubuntu-latest` label between baseline and PR captures.
 - The runner must have outbound network access to fetch Playwright Chromium.
 
 Your repository still owns:
@@ -46,7 +46,7 @@ SnapDrift owns route selection, capture, comparison, skipped-report generation, 
 
 ```yaml
 - name: SnapDrift Baseline
-  uses: ranacseruet/snapdrift@v0.17.0
+  uses: ranacseruet/snapdrift@v0.19.0
   with:
     mode: baseline
     repo-config-path: .github/snapdrift.json
@@ -71,7 +71,7 @@ Then add SnapDrift after the app is running:
 
 ```yaml
 - name: SnapDrift Report
-  uses: ranacseruet/snapdrift@v0.17.0
+  uses: ranacseruet/snapdrift@v0.19.0
   with:
     mode: pr-diff
     github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -86,8 +86,8 @@ The wrappers remain published in their own right, and are equivalent to the disp
 
 | Entry point | Equivalent to |
 |-------------|---------------|
-| `ranacseruet/snapdrift@v0.17.0` with `mode: baseline` | `ranacseruet/snapdrift/actions/baseline@v0.17.0` |
-| `ranacseruet/snapdrift@v0.17.0` with `mode: pr-diff` | `ranacseruet/snapdrift/actions/pr-diff@v0.17.0` |
+| `ranacseruet/snapdrift@v0.19.0` with `mode: baseline` | `ranacseruet/snapdrift/actions/baseline@v0.19.0` |
+| `ranacseruet/snapdrift@v0.19.0` with `mode: pr-diff` | `ranacseruet/snapdrift/actions/pr-diff@v0.19.0` |
 
 Use the wrappers directly when you want to skip the dispatcher's input indirection, and the lower-level `capture`, `compare`, `scope`, `resolve-baseline`, `stage`, `comment`, and `enforce` actions when you need to orchestrate the stages yourself.
 
@@ -112,7 +112,7 @@ permissions:
 
 jobs:
   snapdrift:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -130,7 +130,7 @@ jobs:
           done
 
       - name: SnapDrift Report
-        uses: ranacseruet/snapdrift@v0.17.0
+        uses: ranacseruet/snapdrift@v0.19.0
         with:
           mode: pr-diff
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -154,7 +154,7 @@ permissions:
 
 jobs:
   snapdrift:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -170,7 +170,7 @@ jobs:
           done
 
       - name: SnapDrift Report
-        uses: ranacseruet/snapdrift@v0.17.0
+        uses: ranacseruet/snapdrift@v0.19.0
         with:
           mode: pr-diff
           github-token: ${{ secrets.GITHUB_TOKEN }}

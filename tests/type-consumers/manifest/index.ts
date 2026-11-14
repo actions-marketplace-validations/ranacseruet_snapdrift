@@ -3,7 +3,7 @@ import type {
   VisualRegressionConfig, VisualBaselineResults, VisualScreenshotManifest,
   VisualDiffSummary, VisualDriftSkippedSummary, VisualProvider, SnapConfig,
   ProviderCaptureOptions, ProviderDiffOptions, ProviderPublishBaselineOptions,
-  ProviderFetchBaselineOptions, ProviderBaselineData, ProviderCommentMeta,
+  ProviderCommentMeta,
   ComparisonPolicy, ComparisonMetadata, CaptureProfile, LocalCaptureProfile, CaptureCompatibility
 } from '@snapdrift/manifest';
 
@@ -11,7 +11,9 @@ const snap: SnapConfig = { projectId: 'test', onUnavailable: 'fail', apiKeyEnv: 
 const config: VisualRegressionConfig = {
   baselineArtifactName: 'baseline', workingDirectory: '.', baseUrl: 'https://example.com',
   resultsFile: 'results.json', manifestFile: 'manifest.json', screenshotsRoot: 'screenshots',
-  routes: [{ id: 'home', path: '/', viewport: 'desktop' }],
+  routes: [{ id: 'home', path: '/', viewport: 'desktop', fullPage: false }],
+  screenshot: { fullPage: true },
+  fullPage: false,
   diff: { threshold: 0.01, mode: 'strict', comparisonPolicy: { version: 1, threshold: 0.01 } }, provider: 'snap', snap
 };
 const policy: ComparisonPolicy = config.diff.comparisonPolicy!;
@@ -33,8 +35,9 @@ api.sanitizeRouteId('home/page').toUpperCase();
 api.assertUniqueRouteIdFilenames(['home', 'about']);
 const manifest: VisualScreenshotManifest = api.validateManifest({
   generatedAt: new Date().toISOString(), baseUrl: 'https://example.com',
-  screenshots: [{ id: 'home', path: '/', viewport: 'desktop', imagePath: 'home.png', width: 1, height: 1 }]
+  screenshots: [{ id: 'home', path: '/', viewport: 'desktop', imagePath: 'home.png', width: 1, height: 1, fullPage: false }]
 });
+manifest.screenshots[0].fullPage?.valueOf();
 const legacyProfile: CaptureProfile = { engineVersion: 'v0' };
 declare const localProfile: LocalCaptureProfile;
 const genericProfile: CaptureProfile = localProfile;
@@ -68,12 +71,10 @@ declare const summary: VisualDiffSummary;
 const captureOptions: ProviderCaptureOptions = { purpose: 'diff', routeIds: ['home'] };
 const diffOptions: ProviderDiffOptions = { routeIds: ['home'] };
 const publishOptions: ProviderPublishBaselineOptions = { resultsPath: 'results.json' };
-const fetchOptions: ProviderFetchBaselineOptions = { githubToken: 'fixture' };
 const meta: ProviderCommentMeta = { maxChangedRows: 5 };
 provider.capture(captureOptions).then(result => result.selectedRouteIds[0].toUpperCase());
 provider.diff(diffOptions).then(result => result.summary.threshold.toFixed());
 provider.publishBaseline(publishOptions).then(result => result.bundleDir.toUpperCase());
-provider.fetchLatestBaseline(fetchOptions).then((baseline: ProviderBaselineData | null) => baseline?.headSha.toUpperCase());
 provider.buildCommentBody(summary, meta).toUpperCase();
 provider.buildCommentBody(skipped).toUpperCase();
 // @ts-expect-error invalid viewport preset

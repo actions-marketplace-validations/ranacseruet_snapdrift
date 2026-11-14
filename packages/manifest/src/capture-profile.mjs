@@ -100,7 +100,23 @@ export function checkCaptureProfileCompatibility(baseline, current) {
     return { status: 'incompatible', reason: `capture engine mismatch: baseline is "${baseline.engine.name}" but current is "${current.engine.name}"` };
   }
   if (baseline?.schemaVersion === CAPTURE_PROFILE_SCHEMA_VERSION && current?.schemaVersion === CAPTURE_PROFILE_SCHEMA_VERSION) {
-    const difference = firstDifference(baseline, current);
+    // Snap-batch captures render pixels cloud-side, not on the machine that
+    // submits the request, so that machine's OS metadata (platform) says
+    // nothing about the rendered images. GitHub refreshes runner images in
+    // place, which would otherwise mark every stored snap-batch baseline
+    // incompatible on each image refresh and force a mass re-baselining
+    // unrelated to real visual drift. The exemption keys off the engine
+    // identity, not a self-reported revision string, so host-derived metadata
+    // cannot leak into the comparison for a local capture. Local captures
+    // (snapdrift-local) render on the submitting machine, so platform stays
+    // part of the strict comparison there.
+    const cloudRendered = baseline.engine?.name === 'snap-batch' && current.engine?.name === 'snap-batch';
+    const comparable = (profile) => {
+      if (!cloudRendered) return profile;
+      const { platform, ...renderingProfile } = profile;
+      return renderingProfile;
+    };
+    const difference = firstDifference(comparable(baseline), comparable(current));
     return difference
       ? { status: 'incompatible', reason: `${difference} differs between baseline and current capture` }
       : { status: 'verified' };
@@ -117,7 +133,16 @@ export function checkCaptureProfileCompatibility(baseline, current) {
 
 export function normalizedViewportIdentity(viewport) {
   const descriptor = typeof viewport === 'string' ? VIEWPORT_PRESETS[viewport] : {
-    ...viewport, deviceScaleFactor: 1, isMobile: false, hasTouch: false
+    ...viewport,
+    // Preserve explicit device characteristics on custom viewports and only
+    // default what is absent. Forcing deviceScaleFactor to 1 made a custom
+    // 1440×900 DSF-3 capture test as "compatible" against the plain desktop
+    // preset even though its pixel dimensions differ 3× in each direction,
+    // so the comparison then ran on wildly different-sized images instead of
+    // reporting incompatible_capture.
+    deviceScaleFactor: viewport.deviceScaleFactor ?? 1,
+    isMobile: viewport.isMobile ?? false,
+    hasTouch: viewport.hasTouch ?? false
   };
   if (!descriptor || !Number.isInteger(descriptor.width) || descriptor.width <= 0 || !Number.isInteger(descriptor.height) || descriptor.height <= 0) {
     throw new Error('viewport must be desktop, mobile, or positive integer width and height.');

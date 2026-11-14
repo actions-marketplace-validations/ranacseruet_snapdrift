@@ -15,6 +15,29 @@ describe('@snapdrift/manifest — validateManifest', () => {
     expect(result.screenshots).toHaveLength(2);
   });
 
+  test('accepts screenshot entry with boolean fullPage', () => {
+    const withFullPage = {
+      ...VALID_MANIFEST,
+      screenshots: [
+        { ...VALID_MANIFEST.screenshots[0], fullPage: false },
+        { ...VALID_MANIFEST.screenshots[1], fullPage: true }
+      ]
+    };
+    const result = validateManifest(withFullPage);
+    expect(result.screenshots[0].fullPage).toBe(false);
+    expect(result.screenshots[1].fullPage).toBe(true);
+  });
+
+  test('rejects screenshot entry with non-boolean fullPage', () => {
+    const withBadFullPage = {
+      ...VALID_MANIFEST,
+      screenshots: [
+        { ...VALID_MANIFEST.screenshots[0], fullPage: 'false' }
+      ]
+    };
+    expect(() => validateManifest(withBadFullPage)).toThrow('manifest.screenshots[0].fullPage must be a boolean when present.');
+  });
+
   test('accepts manifest with schemaVersion', () => {
     const withVersion = { ...VALID_MANIFEST, schemaVersion: 1 };
     const result = validateManifest(withVersion);
@@ -307,9 +330,83 @@ describe('capture compatibility', () => {
     });
   });
 
+  test('ignores runner platform drift between cloud-rendered snap-batch captures', () => {
+    const batchProfile = {
+      schemaVersion: 2,
+      engine: { name: 'snap-batch', version: '0.15.0' },
+      engineVersion: '0.15.0',
+      browser: 'chromium',
+      browserRevision: 'cloud',
+      playwrightVersion: 'cloud',
+      platform: { name: 'linux', architecture: 'x64', release: '6.8.0-1019-aws', version: 'Ubuntu 24.04' },
+      locale: 'en-US',
+      timezone: 'UTC',
+      settings: {
+        screenshot: { fullPage: true, animations: 'disabled', caret: 'hide', scale: 'device', omitBackground: false, type: 'png' },
+        readiness: { waitUntil: 'load', settleDelayMs: 300 },
+        context: { isolation: 'cloud-batch', colorScheme: 'light', reducedMotion: 'no-preference', forcedColors: 'none', javaScriptEnabled: true, serviceWorkers: 'allow' },
+        launch: { headless: true, args: [] }
+      }
+    };
+    // Simulates a GitHub runner image refresh between baseline and current.
+    const afterImageRefresh = {
+      ...batchProfile,
+      platform: { name: 'linux', architecture: 'x64', release: '6.14.0-1011-aws', version: 'Ubuntu 26.04' }
+    };
+    expect(checkCaptureProfileCompatibility(batchProfile, afterImageRefresh)).toEqual({ status: 'verified' });
+
+    // Rendering-relevant fields must still be compared for cloud captures.
+    const afterBrowserRoll = { ...batchProfile, engine: { name: 'snap-batch', version: '0.16.0' }, engineVersion: '0.16.0' };
+    expect(checkCaptureProfileCompatibility(batchProfile, afterBrowserRoll)).toEqual({
+      status: 'incompatible',
+      reason: expect.stringContaining('engine.version')
+    });
+
+    // Local captures render on the submitting machine, so platform stays strict.
+    const localWithDifferentPlatform = { ...LOCAL_PROFILE, platform: { ...LOCAL_PROFILE.platform, release: '6.9' } };
+    expect(checkCaptureProfileCompatibility(LOCAL_PROFILE, localWithDifferentPlatform)).toEqual({
+      status: 'incompatible',
+      reason: expect.stringContaining('platform.release')
+    });
+  });
+
   test('normalizes desktop but preserves mobile device characteristics', () => {
     expect(normalizedViewportIdentity('desktop')).toBe(normalizedViewportIdentity({ width: 1440, height: 900 }));
     expect(normalizedViewportIdentity('mobile')).not.toBe(normalizedViewportIdentity({ width: 390, height: 844 }));
+  });
+
+  test('preserves deviceScaleFactor on custom viewports instead of erasing it', () => {
+    // A custom 1440×900 viewport at deviceScaleFactor 3 renders 4320×2700
+    // pixels; it must not test as identical to the desktop preset.
+    expect(normalizedViewportIdentity({ width: 1440, height: 900, deviceScaleFactor: 3 }))
+      .not.toBe(normalizedViewportIdentity('desktop'));
+    // Absent flags still default to the desktop-like identity.
+    expect(normalizedViewportIdentity({ width: 1440, height: 900 }))
+      .toBe(normalizedViewportIdentity('desktop'));
+    expect(normalizedViewportIdentity({ width: 390, height: 844, deviceScaleFactor: 3, isMobile: true, hasTouch: true }))
+      .toBe(normalizedViewportIdentity('mobile'));
+  });
+
+  test('rejects malformed device-characteristic flags on custom viewports', () => {
+    expect(() => validateManifest({
+      ...VALID_MANIFEST,
+      screenshots: [{ ...VALID_MANIFEST.screenshots[0], viewport: { width: 800, height: 600, deviceScaleFactor: 'high' } }]
+    })).toThrow(/deviceScaleFactor/);
+    expect(() => validateManifest({
+      ...VALID_MANIFEST,
+      screenshots: [{ ...VALID_MANIFEST.screenshots[0], viewport: { width: 800, height: 600, isMobile: 'yes' } }]
+    })).toThrow(/isMobile/);
+  });
+
+  test('does not mutate the manifest passed in when defaulting schemaVersion', () => {
+    const input = JSON.parse(JSON.stringify(VALID_MANIFEST));
+    delete input.schemaVersion;
+    validateManifest(input);
+    expect(input.schemaVersion).toBeUndefined();
+  });
+
+  test('rejects a generatedAt that is not an ISO-parseable date', () => {
+    expect(() => validateManifest({ ...VALID_MANIFEST, generatedAt: 'not a date' })).toThrow(/generatedAt/);
   });
 
   test.each(['tablet', { width: 0, height: 900 }, { width: Infinity, height: 900 }, { width: 1440, height: 0 }, { width: 1.5, height: 2 }])('rejects malformed viewport %j', (viewport) => {

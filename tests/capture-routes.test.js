@@ -271,6 +271,76 @@ describe('runBaselineCapture', () => {
         expectContextsClosed(contexts, browser);
     });
 
+    it('does not retry deterministic HTTP failures', async () => {
+        const configPath = await writeConfig(tempDir, [
+            { id: 'gone', path: '/gone', viewport: 'desktop' }
+        ]);
+        let attempts = 0;
+        const { browser, contexts } = createHarness({
+            pageFactory: () => {
+                attempts += 1;
+                return createPage({
+                    goto: jest.fn(async () => {
+                        // Non-resolvable response with a 404 final status.
+                        return { status: () => 404 };
+                    })
+                });
+            }
+        });
+
+        await expect(runBaselineCapture({ configPath, routeIds: ['gone'] }))
+            .rejects.toThrow('SnapDrift capture failed for 1 route(s).');
+
+        expect(attempts).toBe(1);
+        expect(contexts).toHaveLength(1);
+        expectContextsClosed(contexts, browser);
+    });
+
+    it('retries transient 5xx HTTP responses', async () => {
+        const configPath = await writeConfig(tempDir, [
+            { id: 'wobble', path: '/wobble', viewport: 'desktop' }
+        ]);
+        let attempts = 0;
+        createHarness({
+            pageFactory: () => {
+                attempts += 1;
+                return createPage({
+                    goto: jest.fn(async () => ({ status: () => (attempts === 1 ? 503 : 200) }))
+                });
+            }
+        });
+
+        const result = await runBaselineCapture({ configPath, routeIds: ['wobble'] });
+        const results = JSON.parse(await fs.readFile(result.resultsPath, 'utf8'));
+
+        expect(attempts).toBe(2);
+        expect(results.routes[0].status).toBe('passed');
+    });
+
+    it('writes results and manifest with the launch failure recorded when chromium.launch rejects', async () => {
+        const configPath = await writeConfig(tempDir, [
+            { id: 'home-desktop', path: '/', viewport: 'desktop' },
+            { id: 'home-mobile', path: '/', viewport: 'mobile' }
+        ]);
+        launchMock.mockRejectedValue(new Error('Executable does not exist'));
+
+        await expect(runBaselineCapture({ configPath }))
+            .rejects.toThrow('Executable does not exist');
+
+        const results = JSON.parse(await fs.readFile(path.join(tempDir, 'qa-artifacts', 'snapdrift', 'baseline', 'current', 'results.json'), 'utf8'));
+        const manifest = JSON.parse(await fs.readFile(path.join(tempDir, 'qa-artifacts', 'snapdrift', 'baseline', 'current', 'manifest.json'), 'utf8'));
+
+        expect(results.passed).toBe(false);
+        expect(results.routes).toHaveLength(2);
+        expect(results.routes[0]).toEqual(expect.objectContaining({
+            id: 'home-desktop',
+            status: 'failed',
+            error: expect.stringContaining('Browser launch failed: Executable does not exist')
+        }));
+        expect(results.routes[1]).toEqual(expect.objectContaining({ id: 'home-mobile', status: 'failed' }));
+        expect(manifest.screenshots).toHaveLength(0);
+    });
+
     it('retries failed captures in a fresh context so storage from the failed attempt does not leak', async () => {
         const configPath = await writeConfig(tempDir, [
             { id: 'flaky', path: '/flaky', viewport: 'desktop' }
@@ -610,5 +680,101 @@ describe('runBaselineCapture', () => {
         expect(contexts).toHaveLength(2);
         expectContextsClosed(contexts, browser);
         expect(browser.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('respects route-level fullPage: false for viewport-only capture', async () => {
+        const routes = [
+            { id: 'full-page-route', path: '/full', viewport: 'desktop', fullPage: true },
+            { id: 'viewport-only-route', path: '/viewport', viewport: 'desktop', fullPage: false }
+        ];
+        const configPath = await writeConfig(tempDir, routes);
+        const screenshotCalls = [];
+        const desktopPage = createPage({
+            screenshot: jest.fn(async (options) => {
+                screenshotCalls.push(options);
+                const pngBuffer = createPngBuffer(10, 10);
+                await fs.mkdir(path.dirname(options.path), { recursive: true });
+                await fs.writeFile(options.path, pngBuffer);
+                return pngBuffer;
+            })
+        });
+        const { browser, contexts } = createHarness({ desktopPage });
+
+        await runBaselineCapture({ configPath });
+
+        expect(desktopPage.screenshot).toHaveBeenCalledTimes(2);
+        const fullCall = screenshotCalls.find((c) => c.path.includes('full-page-route'));
+        const viewportCall = screenshotCalls.find((c) => c.path.includes('viewport-only-route'));
+        expect(fullCall.fullPage).toBe(true);
+        expect(viewportCall.fullPage).toBe(false);
+
+        const manifestPath = path.join(tempDir, 'qa-artifacts', 'snapdrift', 'baseline', 'current', 'manifest.json');
+        const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+        expect(manifest.captureProfile.settings.screenshot.fullPage).toBe(true);
+        expect(manifest.screenshots.find((s) => s.id === 'full-page-route').fullPage).toBe(true);
+        expect(manifest.screenshots.find((s) => s.id === 'viewport-only-route').fullPage).toBe(false);
+        expectContextsClosed(contexts, browser);
+    });
+
+    it('keeps capture profile fullPage independent of route scoping when only viewport-only route is selected', async () => {
+        const routes = [
+            { id: 'full-page-route', path: '/full', viewport: 'desktop', fullPage: true },
+            { id: 'viewport-only-route', path: '/viewport', viewport: 'desktop', fullPage: false }
+        ];
+        const configPath = await writeConfig(tempDir, routes);
+        const desktopPage = createPage({
+            screenshot: jest.fn(async (options) => {
+                const pngBuffer = createPngBuffer(10, 10);
+                await fs.mkdir(path.dirname(options.path), { recursive: true });
+                await fs.writeFile(options.path, pngBuffer);
+                return pngBuffer;
+            })
+        });
+        const { browser, contexts } = createHarness({ desktopPage });
+
+        await runBaselineCapture({ configPath, routeIds: ['viewport-only-route'] });
+
+        const manifestPath = path.join(tempDir, 'qa-artifacts', 'snapdrift', 'baseline', 'current', 'manifest.json');
+        const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+
+        expect(manifest.captureProfile.settings.screenshot.fullPage).toBe(true);
+        expect(manifest.screenshots).toHaveLength(1);
+        expect(manifest.screenshots[0].id).toBe('viewport-only-route');
+        expect(manifest.screenshots[0].fullPage).toBe(false);
+        expectContextsClosed(contexts, browser);
+    });
+
+    it('respects root-level screenshot.fullPage: false and records it in capture profile', async () => {
+        const configObj = makeConfig(tempDir, [
+            { id: 'inherited-viewport', path: '/inherited', viewport: 'desktop' },
+            { id: 'explicit-full', path: '/explicit', viewport: 'desktop', fullPage: true }
+        ]);
+        configObj.screenshot = { fullPage: false };
+        const configPath = path.join(tempDir, 'snapdrift.json');
+        await fs.writeFile(configPath, JSON.stringify(configObj, null, 2));
+
+        const screenshotCalls = [];
+        const desktopPage = createPage({
+            screenshot: jest.fn(async (options) => {
+                screenshotCalls.push(options);
+                const pngBuffer = createPngBuffer(10, 10);
+                await fs.mkdir(path.dirname(options.path), { recursive: true });
+                await fs.writeFile(options.path, pngBuffer);
+                return pngBuffer;
+            })
+        });
+        const { browser, contexts } = createHarness({ desktopPage });
+
+        await runBaselineCapture({ configPath });
+
+        const manifestPath = path.join(tempDir, 'qa-artifacts', 'snapdrift', 'baseline', 'current', 'manifest.json');
+        const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
+
+        expect(manifest.captureProfile.settings.screenshot.fullPage).toBe(false);
+        const inheritedCall = screenshotCalls.find((c) => c.path.includes('inherited-viewport'));
+        const explicitCall = screenshotCalls.find((c) => c.path.includes('explicit-full'));
+        expect(inheritedCall.fullPage).toBe(false);
+        expect(explicitCall.fullPage).toBe(true);
+        expectContextsClosed(contexts, browser);
     });
 });

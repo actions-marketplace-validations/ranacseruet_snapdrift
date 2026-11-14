@@ -11,7 +11,7 @@ permissions:
 jobs:
   publish:
     name: Publish packages to npm
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # `fetch-depth: 0` clones the full history so the stale-pin gate can evaluate whether the
       # dispatcher's pinned SHA is an ancestor of the newest commit touching actions/. A shallow
@@ -22,14 +22,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
           registry-url: 'https://registry.npmjs.org'
 
       - name: Upgrade npm for trusted publishing (OIDC)
-        run: npm install -g npm@^11.5.1
+        # Exact pin: the npm CLI gatekeeps trusted publishing, so an
+        # unpredictable minor bump could change auth behavior mid-release.
+        run: npm install -g npm@11.5.1
+
+      - name: Audit production dependencies
+        # Fail the release on known high/critical vulnerabilities in the
+        # dependency tree that actually ships (omit dev-only advisories).
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Install dependencies
         run: npm ci

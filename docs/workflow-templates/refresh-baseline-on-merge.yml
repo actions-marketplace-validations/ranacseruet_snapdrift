@@ -35,7 +35,7 @@ jobs:
     concurrency:
       group: snapdrift-baseline-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +82,7 @@ jobs:
 
       - name: Publish SnapDrift baseline
         if: steps.baseline_candidate.outputs.current == 'true'
-        uses: ranacseruet/snapdrift@v0.17.0
+        uses: ranacseruet/snapdrift@v0.19.0
         with:
           mode: baseline
           repo-config-path: .github/snapdrift.json
